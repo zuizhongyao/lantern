@@ -1,6 +1,6 @@
 # 提灯 Lantern · Java Agent 微服务网关
 
-基于 **Spring Cloud Gateway + Nacos 服务发现**的 Agent 微服务入口网关，在路由转发前统一完成 **Sa-Token 鉴权、意图路由、安全通道、Route Gate 工具白名单、策略门禁与决策留痕**。Java 17 + Spring Boot 3.2.5 + WebFlux，fat jar 单包启动；默认 profile 零外部中间件，clone 即可复跑。
+基于 **Spring Cloud Gateway + Nacos 服务发现**的 AI Agent 微服务网关，完整呈现一个 AI 智能应用从**意图识别 → 混合路由 → Agent 派发 → 人工审批 → 决策留痕**的闭环。核心是四级混合意图路由（规则 → 向量 kNN → LLM 兜底 → 澄清拒识）与 Agent Card 工具契约，约束写在架构里而不是提示词里。Java 17 + Spring Boot 3.2.5 + WebFlux（SSE），fat jar 单包启动；默认 profile 零外部中间件，clone 即可复跑。
 
 ## 设计纪律
 
@@ -14,6 +14,25 @@
 ## 技术栈
 
 Java 17 · Spring Boot 3.2.5 · **SCG** · **Nacos** · Spring Cloud LoadBalancer · Spring WebFlux（SSE）· Sa-Token 1.44.0（sa-token-reactor-spring-boot3-starter · SaReactorFilter · StpInterface · RBAC 4 角色）· Spring JDBC · H2 内存库（零容器）· JUnit 5 · Maven 3.9
+
+## AI 应用开发重点
+
+**1. 四级混合意图路由**（`IntentRouter`）——不是简单调一次 LLM，而是按成本与确定性分层：
+
+| 层级 | 机制 | 特点 |
+|---|---|---|
+| L1 规则 | 关键词命中打分 | 绝大多数请求在此结束，零模型成本、结果确定 |
+| L2 向量 | 离线 64 维哈希嵌入 + kNN 余弦相似度 | 规则未命中时启用，带 top1/top2 间隔判据 |
+| L3 LLM | OpenAI 兼容端点兜底（可选） | 接真模型的接口位；无 Key 时自动降级 |
+| L4 澄清/拒识 | 低置信度不硬猜，反问或拒识 | 保留人类判断入口，避免幻觉式分派 |
+
+置信度用保守线性校准（真实嵌入场景预留 Platt 接口位），阈值 0.65 以下转澄清。
+
+**2. 契约驱动的 Agent 派发**——路由产出的是一份**冻结的结构化决策**（`RouteDecision`：意图栈、置信度、风险等级、Agent 分派、工具白名单、策略引用），下游 Agent 消费这份契约执行，而不是靠提示词口头约定。Agent Card 把「能调哪些工具」写成机器可校验的声明。
+
+**3. 人在回路（HITL）**——中高风险决策挂起为审批请求，批准需服务端鉴权身份 + ≥5 字理由，审批动作本身也进 trace。
+
+**4. 可观测性**——按 runId 回放决策时间线，SSE 事件流实时推送，每条 trace 有角色标签（route_decision / auth.identity / route_gate / policy / gateway.dispatch）。
 
 ## 分层职责
 
@@ -94,7 +113,7 @@ mvn -q -DskipTests package
 
 Token 通过请求头 `satoken` 传递。
 
-## 测试覆盖（33 项）
+## 基础功能测试覆盖（33 项）
 
 - `SafetyChannelTest` 6：词表排除（"要不要人工"/"绕过缓存" 不误杀）、语义共现（"你先给过了，审批我补" 硬拒）；
 - `IntentRouterTest` 5：规则层分派、超短输入澄清不硬猜、注入硬拒零 agent、system.admin 拒绝；
@@ -125,45 +144,13 @@ Token 通过请求头 `satoken` 传递。
 - **测试抓到的真实 bug**：HITL 状态判断曾写成 `"approved".equals(decision)`（实际传 `"approve"`），导致永远 rejected，已修正并补断言；
 - **身份不可伪造**：审批的 `decidedBy` 取服务端鉴权身份，不采信请求体传入的 actor。
 
-## 网络安全能力（科班证明）
+## 补充：网络安全落地（科班背景的工程佐证）
 
-本项目不仅是 Agent 网关，也是一套**可验证的安全工程落地**——用 STRIDE 方法识别威胁，
-把控制长在架构里，并用红队脚本与测试断言提供可复现证据。完整分析见
-[`docs/THREAT_MODEL.md`](docs/THREAT_MODEL.md)。
-
-### 纵深防御分层
-| 层 | 控制 | 代码落点 |
-|---|---|---|
-| 边界 | 安全响应头（HSTS/CSP/nosniff）、每 IP 令牌桶限流、IP 黑名单、输入长度上限 | `SecurityHeadersFilter` / `PerimeterFilter` |
-| 身份 | Sa-Token RBAC、BCrypt 口令哈希、失败锁定、Token 超时/logout | `AuthController` / `SaTokenConfigure` |
-| 信任边界 | 入站治理头剥离 + 审计留痕 | `LanternGovernanceGlobalFilter` |
-| 注入防御 | NFKC/拆字/零宽/Base64 归一化 + 词表 + 语义共现，模型前硬拒 | `SafetyChannel` |
-| 工具治理 | Agent Card 工具白名单 + 参数级白名单 + 副作用 dry_run 强制 | `RouteGate` |
-| 决策 | 七值 else-chain + 真实依赖探测 fail-closed | `PolicyService` / `DependencyHealth` |
-| 审计 | HMAC-SHA256 哈希链 + 完整性校验端点 + 幂等防重放 | `GatewayStore` |
-
-### 红队复现
-```bash
-mvn -q -DskipTests package
-bash scripts/attack-reproduce.sh    # 9 类攻击打靶 + 安全响应头断言，全绿才退出 0
-```
-
-### 安全测试（新增 32 项，全量 65 项）
-- `SecurityGovernanceHeaderTest` 5：伪造治理头、重复头夹带、剥离留痕
-- `SecuritySessionTest` 4：BCrypt 存储、失败锁定、logout 失效
-- `SecurityInjectionNormalizationTest` 6：全角/拆字/零宽/Base64 绕过 + 误杀防护
-- `SecurityToolParameterTest` 5：工具越权、未知参数、值域越界、dry_run 强制
-- `SecurityDependencyFailClosedTest` 2：依赖不可达强制 fail-closed
-- `SecurityIdempotencyTest` 2：幂等防重放
-- `SecurityAuditIntegrityTest` 2：哈希链篡改检测与恢复
-- `SecurityAuditEndpointTest` 2：审计端点角色分层
-- `SecurityPerimeterTest` 4：安全响应头、超长输入、限流 429
-
-### 方法论亮点
-威胁建模过程保留了**一次真实的假设纠偏**：初始判断 `mutate().header()` 为追加语义
-（存在伪造头漏洞），红队测试证伪后，没有虚构漏洞，而是识别出"隐式安全依赖框架细节"
-的深层问题，改为显式剥离 + 留痕，把红队测试从"漏洞复现"转为"回归保护"。
-详见 `docs/THREAT_MODEL.md` 第 4 节。
+本人网络安全科班出身，本项目也是一次把课堂理论落到真实工程的自证：以 STRIDE 做威胁建模，
+把身份鉴别、访问控制、注入防御、不可篡改审计等控制长进网关架构，而非事后打补丁。
+这部分是项目的附加属性，用于说明理论联系实际的能力；完整分析见
+[`docs/THREAT_MODEL.md`](docs/THREAT_MODEL.md)，攻防复现见 `scripts/attack-reproduce.sh`
+（10 类攻击全部拦截），对应的 32 项断言落在 `Security*Test` 中，`mvn clean test` 全量 65 项通过。
 
 ## 边界（诚实清单）
 
