@@ -1,0 +1,18 @@
+# Nacos profile：把 /agent/** 动态路由到注册中心里的 lantern-agent 服务。
+# 启动：java -jar target/lantern-gateway-1.0.0.jar --spring.profiles.active=nacos
+#       （需要本机或指定地址的 Nacos 2.x，环境变量 NACOS_ADDR 可覆盖）
+spring:
+  cloud:
+    nacos:
+      discovery:
+        enabled: true
+        server-addr: ${NACOS_ADDR:127.0.0.1:8848}
+        namespace: ${NACOS_NAMESPACE:public}
+        group: ${NACOS_GROUP:DEFAULT_GROUP}
+        username: ${NACOS_USER:}
+        password: ${NACOS_PASSWORD:}
+    gateway:
+      discovery:
+        locator:
+          enabled: true
+          lower-case-service-id: true

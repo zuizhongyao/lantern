@@ -1,0 +1,29 @@
+server:
+  port: 18080
+
+spring:
+  application:
+    name: lantern-gateway
+  cloud:
+    # 默认 profile：零外部中间件、clone 即可复跑。Nacos 服务发现由 application-nacos.yml 开启。
+    nacos:
+      discovery:
+        enabled: false
+    gateway:
+      discovery:
+        locator:
+          enabled: false
+  sql:
+    init:
+      mode: always
+      schema-locations: classpath:schema.sql
+  datasource:
+    url: jdbc:h2:mem:lantern;DB_CLOSE_DELAY=-1;MODE=PostgreSQL
+    driver-class-name: org.h2.Driver
+    username: sa
+    password: ""
+
+lantern:
+  policy-id: lantern.risk.v1
+  confidence-threshold: 0.65
+  hitl-ttl: 120
