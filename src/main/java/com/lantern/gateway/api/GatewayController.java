@@ -73,6 +73,12 @@ public class GatewayController {
         return Mono.just(service.trace(runId));
     }
 
+    /** 审计链完整性校验（auditor/admin）：返回链是否完整与首个断点。 */
+    @GetMapping("/trace/integrity")
+    public Mono<Map<String, Object>> traceIntegrity() {
+        return Mono.just(service.traceIntegrity());
+    }
+
     /** 安全通道自测端点：返回可解释命中理由。 */
     @GetMapping("/safety:check")
     public Mono<Map<String, Object>> safety(@RequestParam String q) {

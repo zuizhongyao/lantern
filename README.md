@@ -125,6 +125,46 @@ Token 通过请求头 `satoken` 传递。
 - **测试抓到的真实 bug**：HITL 状态判断曾写成 `"approved".equals(decision)`（实际传 `"approve"`），导致永远 rejected，已修正并补断言；
 - **身份不可伪造**：审批的 `decidedBy` 取服务端鉴权身份，不采信请求体传入的 actor。
 
+## 网络安全能力（科班证明）
+
+本项目不仅是 Agent 网关，也是一套**可验证的安全工程落地**——用 STRIDE 方法识别威胁，
+把控制长在架构里，并用红队脚本与测试断言提供可复现证据。完整分析见
+[`docs/THREAT_MODEL.md`](docs/THREAT_MODEL.md)。
+
+### 纵深防御分层
+| 层 | 控制 | 代码落点 |
+|---|---|---|
+| 边界 | 安全响应头（HSTS/CSP/nosniff）、每 IP 令牌桶限流、IP 黑名单、输入长度上限 | `SecurityHeadersFilter` / `PerimeterFilter` |
+| 身份 | Sa-Token RBAC、BCrypt 口令哈希、失败锁定、Token 超时/logout | `AuthController` / `SaTokenConfigure` |
+| 信任边界 | 入站治理头剥离 + 审计留痕 | `LanternGovernanceGlobalFilter` |
+| 注入防御 | NFKC/拆字/零宽/Base64 归一化 + 词表 + 语义共现，模型前硬拒 | `SafetyChannel` |
+| 工具治理 | Agent Card 工具白名单 + 参数级白名单 + 副作用 dry_run 强制 | `RouteGate` |
+| 决策 | 七值 else-chain + 真实依赖探测 fail-closed | `PolicyService` / `DependencyHealth` |
+| 审计 | HMAC-SHA256 哈希链 + 完整性校验端点 + 幂等防重放 | `GatewayStore` |
+
+### 红队复现
+```bash
+mvn -q -DskipTests package
+bash scripts/attack-reproduce.sh    # 9 类攻击打靶 + 安全响应头断言，全绿才退出 0
+```
+
+### 安全测试（新增 32 项，全量 65 项）
+- `SecurityGovernanceHeaderTest` 5：伪造治理头、重复头夹带、剥离留痕
+- `SecuritySessionTest` 4：BCrypt 存储、失败锁定、logout 失效
+- `SecurityInjectionNormalizationTest` 6：全角/拆字/零宽/Base64 绕过 + 误杀防护
+- `SecurityToolParameterTest` 5：工具越权、未知参数、值域越界、dry_run 强制
+- `SecurityDependencyFailClosedTest` 2：依赖不可达强制 fail-closed
+- `SecurityIdempotencyTest` 2：幂等防重放
+- `SecurityAuditIntegrityTest` 2：哈希链篡改检测与恢复
+- `SecurityAuditEndpointTest` 2：审计端点角色分层
+- `SecurityPerimeterTest` 4：安全响应头、超长输入、限流 429
+
+### 方法论亮点
+威胁建模过程保留了**一次真实的假设纠偏**：初始判断 `mutate().header()` 为追加语义
+（存在伪造头漏洞），红队测试证伪后，没有虚构漏洞，而是识别出"隐式安全依赖框架细节"
+的深层问题，改为显式剥离 + 留痕，把红队测试从"漏洞复现"转为"回归保护"。
+详见 `docs/THREAT_MODEL.md` 第 4 节。
+
 ## 边界（诚实清单）
 
 - LLM 兜底端点预留但未接真模型；无 Key 时 kNN 阈值不足即澄清，不硬猜；

@@ -23,7 +23,16 @@ spring:
     username: sa
     password: ""
 
+# Sa-Token 会话生命周期：30 分钟无操作冻结 / 8 小时绝对过期。
+sa-token:
+  timeout: 28800
+  active-timeout: 1800
+
 lantern:
   policy-id: lantern.risk.v1
   confidence-threshold: 0.65
   hitl-ttl: 120
+  security:
+    blocked-ips: ""
+    rate-limit-per-minute: 60
+    max-input-length: 2048

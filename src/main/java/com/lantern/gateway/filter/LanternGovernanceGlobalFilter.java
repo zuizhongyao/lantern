@@ -60,6 +60,12 @@ public class LanternGovernanceGlobalFilter implements GlobalFilter, Ordered {
             return write(exchange, HttpStatus.BAD_REQUEST,
                     Map.of("blocked", true, "reason", "query param 'input' is required"));
         }
+        // 输入长度上限：防资源耗尽与超长 payload 绕过词表窗口。
+        int maxInput = env.getProperty("lantern.security.max-input-length", Integer.class, 2048);
+        if (input.length() > maxInput) {
+            return write(exchange, HttpStatus.BAD_REQUEST,
+                    Map.of("blocked", true, "reason", "input exceeds max length " + maxInput));
+        }
 
         // WebFlux 下 Sa-Token 上下文在 Reactor Context，用 sync 包装读取身份并调用治理链。
         return SaReactorHolder.sync(() -> decide(input)).flatMap(decision -> {
@@ -83,14 +89,42 @@ public class LanternGovernanceGlobalFilter implements GlobalFilter, Ordered {
 
             String mode = env.acceptsProfiles(org.springframework.core.env.Profiles.of("nacos"))
                     ? "nacos-lb" : "local-stub";
+
+            // 信任边界：入站治理头一律不可信，先剥离并记录，再写网关签发的头。
+            // 防御意图显式化——不依赖 mutate().header() 的覆盖语义（框架实现细节）。
+            var inbound = exchange.getRequest().getHeaders();
+            var forged = inbound.keySet().stream()
+                    .filter(k -> k.toLowerCase(java.util.Locale.ROOT).startsWith("x-lantern-"))
+                    .sorted().toList();
+            if (!forged.isEmpty()) {
+                store.saveTrace(GatewayStore.trace(decision.routeId(), decision.routeId(),
+                        "gateway.header_stripped", decision.actor(),
+                        "stripped inbound governance headers: " + forged, true));
+            }
+
+            // 幂等闸：同一 routeId 只允许派发一次，重放请求短路 409。
+            // 防重放攻击；唯一约束保证并发下也只有一个请求能登记成功。
+            if (!store.claimIdempotency(decision.routeId(), "agent.dispatch",
+                    decision.routeId(), decision.routeId())) {
+                store.saveTrace(GatewayStore.trace(decision.routeId(), decision.routeId(),
+                        "gateway.replay_rejected", decision.actor(),
+                        "duplicate dispatch for routeId=" + decision.routeId(), true));
+                return write(exchange, HttpStatus.CONFLICT, java.util.Map.of(
+                        "blocked", true, "reason", "replay rejected: duplicate dispatch"));
+            }
+
             ServerHttpRequest request = exchange.getRequest().mutate()
-                    .header("X-Lantern-Mode", mode)
-                    .header("X-Lantern-Route-Id", decision.routeId())
-                    .header("X-Lantern-Actor", decision.actor())
-                    .header("X-Lantern-Gate", decision.gate())
-                    .header("X-Lantern-Policy", decision.policy())
-                    .header("X-Lantern-Intent", decision.intent())
-                    .header("X-Lantern-Hitl-Required", String.valueOf(decision.hitlRequired()))
+                    .headers(headers -> {
+                        headers.keySet().removeIf(
+                                k -> k.toLowerCase(java.util.Locale.ROOT).startsWith("x-lantern-"));
+                        headers.set("X-Lantern-Mode", mode);
+                        headers.set("X-Lantern-Route-Id", decision.routeId());
+                        headers.set("X-Lantern-Actor", decision.actor());
+                        headers.set("X-Lantern-Gate", decision.gate());
+                        headers.set("X-Lantern-Policy", decision.policy());
+                        headers.set("X-Lantern-Intent", decision.intent());
+                        headers.set("X-Lantern-Hitl-Required", String.valueOf(decision.hitlRequired()));
+                    })
                     .build();
             store.saveTrace(GatewayStore.trace(decision.routeId(), decision.routeId(),
                     "gateway.dispatch", decision.actor(), "forward:" + mode, false));

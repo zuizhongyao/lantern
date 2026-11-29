@@ -5,6 +5,7 @@ import com.lantern.gateway.domain.PolicyDecision;
 import com.lantern.gateway.domain.RouteDecision;
 import com.lantern.gateway.domain.SafetyFinding;
 import com.lantern.gateway.domain.TraceEvent;
+import com.lantern.gateway.policy.DependencyHealth;
 import com.lantern.gateway.policy.PolicyService;
 import com.lantern.gateway.policy.RouteGate;
 import com.lantern.gateway.router.IntentRouter;
@@ -25,12 +26,15 @@ public class GatewayService {
     private final RouteGate gate;
     private final PolicyService policy;
     private final GatewayStore store;
+    private final DependencyHealth dependencyHealth;
 
-    public GatewayService(IntentRouter router, RouteGate gate, PolicyService policy, GatewayStore store) {
+    public GatewayService(IntentRouter router, RouteGate gate, PolicyService policy,
+                          GatewayStore store, DependencyHealth dependencyHealth) {
         this.router = router;
         this.gate = gate;
         this.policy = policy;
         this.store = store;
+        this.dependencyHealth = dependencyHealth;
     }
 
     public record RouteResult(Map<String, Object> response, String kind) {}
@@ -84,12 +88,13 @@ public class GatewayService {
         store.saveRoute(route);
         store.updateGate(route.routeId(), finalStatus);
 
-        // 策略门禁复核：契约携带的风险进入七值裁决。
+        // 策略门禁复核：契约携带的风险 + 真实依赖健康进入七值裁决。
+        // dependency_ok 来自探针而非硬编码 true，兑现「依赖不可达 fail-closed」。
         PolicyDecision pd = policy.evaluate(Map.of(
                 "action", "read",
                 "risk_tier", route.riskTier(),
                 "security_risk", route.policyRef().securityRisk(),
-                "dependency_ok", true,
+                "dependency_ok", dependencyHealth.coreStoreAvailable(),
                 "evidence_verdicts", List.of(),
                 "dissent_count", 0,
                 "target_count", 1));
@@ -133,6 +138,11 @@ public class GatewayService {
 
     public Map<String, Object> trace(String routeId) {
         return Map.of("routeId", routeId, "events", store.traceByRoute(routeId));
+    }
+
+    /** 审计链完整性校验，供 auditor 端点调用。 */
+    public Map<String, Object> traceIntegrity() {
+        return store.verifyIntegrity();
     }
 
     public List<Map<String, Object>> policies() {
