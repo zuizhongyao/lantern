@@ -27,14 +27,17 @@ public class GatewayService {
     private final PolicyService policy;
     private final GatewayStore store;
     private final DependencyHealth dependencyHealth;
+    private final com.lantern.gateway.router.LlmIntentClassifier llm;
 
     public GatewayService(IntentRouter router, RouteGate gate, PolicyService policy,
-                          GatewayStore store, DependencyHealth dependencyHealth) {
+                          GatewayStore store, DependencyHealth dependencyHealth,
+                          com.lantern.gateway.router.LlmIntentClassifier llm) {
         this.router = router;
         this.gate = gate;
         this.policy = policy;
         this.store = store;
         this.dependencyHealth = dependencyHealth;
+        this.llm = llm;
     }
 
     public record RouteResult(Map<String, Object> response, String kind) {}
@@ -53,7 +56,9 @@ public class GatewayService {
                     "kind", "clarification",
                     "questionId", ask.clarification().questionId(),
                     "question", ask.clarification().question(),
-                    "candidateIntents", ask.clarification().candidateIntents()), "clarification");
+                    "candidateIntents", ask.clarification().candidateIntents(),
+                    // L3 降级理由（如 llm=no_api_key / llm=below_threshold），说明为什么没猜。
+                    "detail", ask.clarification().detail()), "clarification");
         }
 
         RouteDecision route = ((IntentRouter.Decision) outcome).route();
@@ -130,10 +135,13 @@ public class GatewayService {
     }
 
     public Map<String, Object> health() {
-        return Map.of(
-                "status", "UP",
-                "service", "lantern-gateway",
-                "traceEvents", store.traceCount());
+        Map<String, Object> h = new LinkedHashMap<>();
+        h.put("status", "UP");
+        h.put("service", "lantern-gateway");
+        h.put("traceEvents", store.traceCount());
+        // L3 运行状态：只读、不含密钥。missing=disabled|no_api_key 说明当前是结构性降级。
+        h.put("llmFallback", llm.status());
+        return h;
     }
 
     public Map<String, Object> trace(String routeId) {

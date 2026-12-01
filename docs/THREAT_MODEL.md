@@ -150,7 +150,9 @@
 | 限流为单实例内存实现 | 零外部依赖，clone 即跑 | 多实例部署换 Redis 分布式限流 |
 | 失败锁定为内存计数 | 重启即清空 | 生产接 Redis 持久化计数 |
 | 审计日志存 H2 内存 | 重启丢失 | 生产接不可变对象存储 + WORM |
-| LLM 兜底端点未接真模型 | 预留接口位 | 接入后需补输出过滤与提示词隔离 |
+| LLM 兜底无重试与熔断 | 超时 1.5s 即降级为澄清，不重试（避免放大延迟与成本） | 接入高频场景前补指数退避重试 + 熔断半开探测 |
+| LLM 兜底未经真实模型评测 | 白名单/阈值/异常降级均已测（`LlmIntentFallbackTest` 9 项），但准确率未实测 | 按业务意图体系标注样本做离线回归，再定 `min-confidence` |
+| L3 在事件循环线程上同步调用 | 治理链已在 `SaReactorHolder.sync()` 内，与既有 JDBC 同步调用一致 | 生产改全异步或 offload 到 `boundedElastic`，避免高并发下占满 netty 线程 |
 | Base64 解码仅整段匹配 | 分片编码可绕过 | 生产用专用检测器 + 语义模型 |
 
 ---
@@ -158,11 +160,14 @@
 ## 6. 复现方式
 
 ```bash
-# 全量测试（65 项，含全部安全测试）
+# 全量测试（75 项，含全部安全测试与 L3 兜底 9 项）
 mvn test
 
 # 红队脚本（端到端攻击打靶）
 bash scripts/attack-reproduce.sh
+
+# L3 状态自检（未配 Key 时应为 llm=disabled / llm=no_api_key）
+curl -s http://127.0.0.1:18080/health | python -c "import sys,json;print(json.load(sys.stdin)['llmFallback'])"
 
 # 审计链完整性校验（需 auditor Token）
 curl -H "satoken: <AUDITOR_TOKEN>" http://127.0.0.1:18080/trace/integrity

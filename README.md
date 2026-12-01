@@ -13,7 +13,7 @@
 
 ## 技术栈
 
-Java 17 · Spring Boot 3.2.5 · **SCG** · **Nacos** · Spring Cloud LoadBalancer · Spring WebFlux（SSE）· Sa-Token 1.44.0（sa-token-reactor-spring-boot3-starter · SaReactorFilter · StpInterface · RBAC 4 角色）· Spring JDBC · H2 内存库（零容器）· JUnit 5 · Maven 3.9
+Java 17 · Spring Boot 3.2.5 · **SCG** · **Nacos** · Spring Cloud LoadBalancer · Spring WebFlux（SSE）· Sa-Token 1.44.0（sa-token-reactor-spring-boot3-starter · SaReactorFilter · StpInterface · RBAC 4 角色）· JDK HttpClient（OpenAI 兼容 LLM 兜底）· Spring JDBC · H2 内存库（零容器）· JUnit 5 · Maven 3.9
 
 ## AI 应用开发重点
 
@@ -23,10 +23,20 @@ Java 17 · Spring Boot 3.2.5 · **SCG** · **Nacos** · Spring Cloud LoadBalance
 |---|---|---|
 | L1 规则 | 关键词命中打分 | 绝大多数请求在此结束，零模型成本、结果确定 |
 | L2 向量 | 离线 64 维哈希嵌入 + kNN 余弦相似度 | 规则未命中时启用，带 top1/top2 间隔判据 |
-| L3 LLM | OpenAI 兼容端点兜底（可选） | 接真模型的接口位；无 Key 时自动降级 |
+| L3 LLM | OpenAI 兼容 `/chat/completions` 真实调用（`LlmIntentClassifier`） | 仅在 L1 未命中且 L2 间隔不足时发起；模型输出过白名单+阈值校验；无 Key / 超时 / 非 2xx / 坏 JSON 一律结构性降级为澄清 |
 | L4 澄清/拒识 | 低置信度不硬猜，反问或拒识 | 保留人类判断入口，避免幻觉式分派 |
 
 置信度用保守线性校准（真实嵌入场景预留 Platt 接口位），阈值 0.65 以下转澄清。
+
+**L3 的边界在代码里，不在提示词里**：模型返回的 `intent` 必须落在白名单内（`system.admin` 已从候选集剔除——高危意图不允许由模型"判断"出来）、`confidence` 必须是 `[0,1]` 且过 0.7 阈值，任一不过即作废，绝不进入 Route Gate。开启方式：
+
+```bash
+LANTERN_LLM_ENABLED=true LANTERN_LLM_API_KEY=sk-xxx \
+LANTERN_LLM_BASE_URL=https://dashscope.aliyuncs.com/compatible-mode/v1 \
+LANTERN_LLM_MODEL=qwen-plus java -jar target/lantern-gateway-1.0.0.jar
+```
+
+默认关闭且无 Key 时行为不变（clone 即跑、零成本）。`GET /health` 的 `llmFallback` 字段会如实回报 `available` 与 `degradeReason`（`llm=disabled` / `llm=no_api_key`），现场一眼能确认"是真接了还是在降级"。采纳后 `chosenPath=llm`，`rationale` 带上 `model` / `model_conf` / `latency_ms`，可直接从 trace 看出这单花到了第几层。
 
 **2. 契约驱动的 Agent 派发**——路由产出的是一份**冻结的结构化决策**（`RouteDecision`：意图栈、置信度、风险等级、Agent 分派、工具白名单、策略引用），下游 Agent 消费这份契约执行，而不是靠提示词口头约定。Agent Card 把「能调哪些工具」写成机器可校验的声明。
 
@@ -40,7 +50,7 @@ Java 17 · Spring Boot 3.2.5 · **SCG** · **Nacos** · Spring Cloud LoadBalance
 | ----- | ------------------------------------------------- | -------------------------------- |
 | 身份层   | Sa-Token `SaReactorFilter`                        | 登录校验、4 角色 RBAC、身份注入治理链           |
 | 网关路由层 | `GatewayRoutes` + `LanternGovernanceGlobalFilter` | `/agent/**` 路由转发、治理前置、治理结论写下游请求头 |
-| 路由层   | `IntentRouter`                                    | 规则 → 向量 kNN → LLM 兜底接口 → 澄清拒识    |
+| 路由层   | `IntentRouter` + `LlmIntentClassifier`             | 规则 → 向量 kNN → LLM 兜底 → 澄清拒识          |
 | 安全层   | `SafetyChannel`                                   | 词表排除 + 语义对象×动作共现，模型前硬拒           |
 | 契约层   | `RouteGate`                                       | Agent Card 工具白名单，越权升级不派发         |
 | 策略层   | `PolicyService`                                   | 七值 else-chain + fail-closed      |
@@ -150,12 +160,12 @@ Token 通过请求头 `satoken` 传递。
 把身份鉴别、访问控制、注入防御、不可篡改审计等控制长进网关架构，而非事后打补丁。
 这部分是项目的附加属性，用于说明理论联系实际的能力；完整分析见
 [`docs/THREAT_MODEL.md`](docs/THREAT_MODEL.md)，攻防复现见 `scripts/attack-reproduce.sh`
-（10 类攻击全部拦截），对应的 32 项断言落在 `Security*Test` 中，`mvn clean test` 全量 65 项通过。
+（10 类攻击全部拦截），对应的 32 项断言落在 `Security*Test` 中，`mvn clean test` 全量 75 项通过。
 
 ## 边界（诚实清单）
 
-- LLM 兜底端点预留但未接真模型；无 Key 时 kNN 阈值不足即澄清，不硬猜；
+- L3 LLM 兜底已接真实 OpenAI 兼容端点（`LlmIntentClassifier`），默认关闭；未配置 Key 时结构性降级为澄清，不硬猜。**未做**重试与熔断（超时即降级），也**未在**真实商用模型上做准确率评测——准确率仍需业务方按自己的意图体系标注样本后回归；
 - Platt 校准器仅保留接口位，未拟合参数；
 - 四张业务场景图不在本工程范围，当前实现聚焦鉴权 + 路由 + 治理 + 转发 + 留痕；
 - 核心表 4 张（route_decision / trace_event / hitl_request / side_effect_ledger）；
-- 24 个 Java 文件 / 1776 行（含测试），fat jar 48MB。
+- 38 个 Java 文件（含测试），fat jar 48MB。

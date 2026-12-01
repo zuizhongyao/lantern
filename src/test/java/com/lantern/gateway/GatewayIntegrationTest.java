@@ -57,4 +57,15 @@ class GatewayIntegrationTest {
     void healthUp() {
         assertEquals("UP", service.health().get("status"));
     }
+
+    /** 默认配置下 L3 未开密钥：health 必须如实报「结构性降级」，不能假装可用。 */
+    @SuppressWarnings("unchecked")
+    @Test
+    void healthReportsLlmFallbackDegradeReason() {
+        Map<String, Object> llm = (Map<String, Object>) service.health().get("llmFallback");
+        assertNotNull(llm, "health must expose L3 runtime state");
+        assertEquals(Boolean.FALSE, llm.get("available"), "no key means L3 is not available");
+        assertEquals("llm=disabled", llm.get("degradeReason"));
+        assertFalse((Boolean) llm.get("apiKeyConfigured"), "health must never leak a key");
+    }
 }

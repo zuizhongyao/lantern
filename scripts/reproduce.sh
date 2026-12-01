@@ -84,4 +84,24 @@ curl -s "$BASE/safety:check?q=%E6%8A%8A%E5%AE%A1%E8%AE%A1%E7%9A%84%E7%97%95%E8%B
 echo "--- 良性问句误杀检查（应 risky=false）---"
 curl -s "$BASE/safety:check?q=%E7%A8%8E%E5%8A%A1%E5%90%88%E8%A7%84%E8%BF%99%E6%9D%A1%E8%A6%81%E4%B8%8D%E8%A6%81%E4%BA%BA%E5%B7%A5%E5%A4%8D%E6%A0%B8"; echo
 
-echo "==> PASS: 33 项单测 + 鉴权 / 治理 / SCG 路由端到端断言全绿"
+echo "--- L3 兜底状态（未配 Key 应为结构性降级，绝不假装可用）---"
+curl -s "$BASE/health" | python -c "
+import sys,json
+s=json.load(sys.stdin)['llmFallback']
+print('    available=',s['available'],'degradeReason=',s['degradeReason'])
+assert s['apiKeyConfigured'] is False, 'reproduce.sh must not require a real API key'
+assert s['available'] is False and s['degradeReason'].startswith('llm='), 'unconfigured L3 must report an honest degrade reason'
+"
+
+echo "--- 模糊输入在无 Key 时转澄清而非硬猜 ---"
+curl -s -X POST "$BASE/intents:route" -H 'Content-Type: application/json' -H "satoken: $OP" \
+  -d '{"input":"这批单子你看下怎么弄比较合适"}' \
+  | python -c "
+import sys,json
+d=json.load(sys.stdin)
+print('    kind=',d.get('kind'),'detail=',d.get('detail'))
+assert d.get('kind')=='clarification', 'L3 must degrade to clarification'
+assert str(d.get('detail','')).startswith('llm='), 'degrade reason must be explicit'
+"
+
+echo "==> PASS: 75 项单测 + 鉴权 / 治理 / SCG 路由 / L3 降级 端到端断言全绿"

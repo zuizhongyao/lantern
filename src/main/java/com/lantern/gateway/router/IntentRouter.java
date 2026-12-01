@@ -2,6 +2,7 @@ package com.lantern.gateway.router;
 
 import com.lantern.gateway.domain.RouteDecision;
 import com.lantern.gateway.domain.SafetyFinding;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Component;
 
 import java.time.Instant;
@@ -11,16 +12,28 @@ import java.util.*;
  * 四级混合路由：规则 → 向量 kNN → LLM 兜底 → 澄清/拒识。
  *
  * 纪律：低置信度绝不硬猜；top1/top2 间隔判据；多数请求在第一层结束。
- * 本版内置确定性离线 kNN（哈希嵌入），LLM 兜底走可选 OpenAI 兼容端点，
- * 无 Key 时自动降级为澄清——保持「clone 下来零成本跑通」。
+ * 本版内置确定性离线 kNN（哈希嵌入），LLM 兜底走 {@link LlmIntentClassifier} 的
+ * OpenAI 兼容端点，无 Key / 未开启时结构性降级为澄清——保持「clone 下来零成本跑通」。
+ *
+ * 各层产出统一落到「冻结契约」RouteDecision：
+ * chosenPath 会标注 rule / knn / llm，事后可从 trace 直接看出该请求花到第几层。
  */
 @Component
 public class IntentRouter {
 
     private final SafetyChannel safety;
+    private final LlmIntentClassifier llm;
 
-    public IntentRouter(SafetyChannel safety) {
+    /** 容器装配：L3 由配置决定是否具备调用条件。 */
+    @Autowired
+    public IntentRouter(SafetyChannel safety, LlmIntentClassifier llm) {
         this.safety = safety;
+        this.llm = llm;
+    }
+
+    /** 不经容器的构造（单测 / 嵌入场景）：L3 关闭，行为等价于无 Key 时的结构性降级。 */
+    public IntentRouter(SafetyChannel safety) {
+        this(safety, LlmIntentClassifier.disabled());
     }
 
     private record IntentSpec(List<String> keywords, String risk) {}
@@ -58,7 +71,12 @@ public class IntentRouter {
             "Q_ARBITRATE", "你希望众议给出分歧矩阵，还是直接回放昨晚的调用树？",
             "Q_GENERIC", "请补充：这是一个故障、一张待核验单据，还是一个方案分歧？");
 
-    public record Clarification(String questionId, String question, List<String> candidateIntents) {}
+    public record Clarification(String questionId, String question, List<String> candidateIntents,
+                                String detail) {
+        public Clarification(String questionId, String question, List<String> candidateIntents) {
+            this(questionId, question, candidateIntents, "");
+        }
+    }
     public sealed interface Outcome permits Decision, Ask {}
     public record Decision(RouteDecision route) implements Outcome {}
     public record Ask(Clarification clarification) implements Outcome {}
@@ -154,6 +172,17 @@ public class IntentRouter {
         return new Ask(new Clarification(qid, CLARIFICATIONS.get(qid), candidates));
     }
 
+    private static Ask ask(String qid, List<String> candidates, String detail) {
+        return new Ask(new Clarification(qid, CLARIFICATIONS.get(qid), candidates, detail));
+    }
+
+    /** L3 可选意图集：TAXONOMY 去掉 system.admin。模型不能「发现」高危意图。 */
+    private static List<String> llmCandidates() {
+        return TAXONOMY.keySet().stream()
+                .filter(i -> !"system.admin".equals(i))
+                .toList();
+    }
+
     /** 统一入口。安全通道先行，命中即硬拒，不进路由。 */
     public Outcome route(String input, String priorIntent) {
         String text = input == null ? "" : input.trim();
@@ -180,7 +209,7 @@ public class IntentRouter {
         if (best.score() > 0) {
             path = "rule";
         } else {
-            // 规则无命中 → kNN + 间隔判据；不足则拒识澄清（无 Key 降级）。
+            // 规则无命中 → kNN + 间隔判据；仍不足则进 L3 LLM 兜底。
             List<Ranked> knn = ranked(knnScores(text));
             Ranked top = knn.get(0);
             double margin = top.score() - knn.get(1).score();
@@ -188,7 +217,21 @@ public class IntentRouter {
                 best = top;
                 path = "knn";
             } else {
-                return ask("Q_GENERIC", knn.subList(0, 2).stream().map(Ranked::intent).toList());
+                // L3：模型只能从白名单里选，且必须过阈值；不可用/不达标即结构性降级为澄清。
+                // 白名单显式剔除 system.admin —— 高危意图不允许由模型「判断」出来，只能由规则命中后拒。
+                LlmIntentClassifier.Result l3 = llm.classify(text, llmCandidates());
+                if (l3.verdict().isPresent() && calibrate(l3.verdict().get().confidence()) >= 0.65) {
+                    LlmIntentClassifier.Verdict v = l3.verdict().get();
+                    String risk = TAXONOMY.get(v.intent()).risk();
+                    return build(v.intent(), "llm", v.confidence(),
+                            "path=llm; primary=" + v.intent() + "; model=" + v.model()
+                                    + "; model_conf=" + v.confidence()
+                                    + "; latency_ms=" + v.latencyMs() + "; risk=" + risk,
+                            risk, assignments(v.intent(), risk), "pending", "none", false, priorIntent);
+                }
+                // 兜底不成立：保留 L3 的降级理由，方便解释「为什么没猜」。
+                return ask("Q_GENERIC", knn.subList(0, 2).stream().map(Ranked::intent).toList(),
+                        l3.reason());
             }
         }
 

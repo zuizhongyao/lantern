@@ -36,3 +36,18 @@ lantern:
     blocked-ips: ""
     rate-limit-per-minute: 60
     max-input-length: 2048
+  # L3 意图识别兜底（OpenAI 兼容 /chat/completions）。
+  # 纪律：默认关闭 + 无 Key 时结构性降级为澄清，仅 L1 未命中且 L2 间隔不足时才发起调用。
+  # 开启示例：
+  #   LANTERN_LLM_ENABLED=true LANTERN_LLM_API_KEY=sk-xxx \
+  #   LANTERN_LLM_BASE_URL=https://dashscope.aliyuncs.com/compatible-mode/v1 \
+  #   LANTERN_LLM_MODEL=qwen-plus java -jar target/lantern-gateway-1.0.0.jar
+  llm:
+    enabled: ${LANTERN_LLM_ENABLED:false}
+    base-url: ${LANTERN_LLM_BASE_URL:https://api.openai.com/v1}
+    api-key: ${LANTERN_LLM_API_KEY:}
+    model: ${LANTERN_LLM_MODEL:gpt-4o-mini}
+    # 超时要短：L3 是兜底，慢过 1.5s 就该转澄清而不是拖住请求。
+    timeout-ms: ${LANTERN_LLM_TIMEOUT_MS:1500}
+    min-confidence: ${LANTERN_LLM_MIN_CONFIDENCE:0.7}
+    max-input-chars: 512
